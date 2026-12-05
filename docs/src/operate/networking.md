@@ -62,6 +62,37 @@ The policy chains are closed (a single `DROP`) while no sandbox is attached, so 
 
 Template build VMs get a fresh TAP without egress hooks: builds have unrestricted egress.
 
+### Network hook
+
+`vmon serve --net-hook <PATH>` (`VMON_NET_HOOK`, Linux TAP networking, unset by default) names a command the node runs when a sandbox's TAP attaches and detaches. It lets the host add per-sandbox networking of its own, keyed by the TAP: routing through a chosen gateway, accounting, extra firewall rules. Template build VMs run no hook. Startup fails when the path is not a file; on user-mode networking the flag logs a warning and is ignored.
+
+| Event | When | On failure |
+|---|---|---|
+| `attach` | the TAP is ready, before the sandbox's VMM starts (create, fork, resume), so it completes before the guest sends its first packet | the start fails with an error naming the hook; `detach` then runs for the same attachment and the VM never starts |
+| `detach` | the VMM has stopped (pause, kill, guest poweroff or crash, a failed start, or found gone after a node restart), before the TAP is reused or deleted | logged as a warning; the TAP is released anyway |
+
+The command runs with no arguments and a cleared environment holding only the node's `PATH` and:
+
+| Variable | Value |
+|---|---|
+| `VMON_HOOK_EVENT` | `attach` or `detach` |
+| `VMON_HOOK_SANDBOX_ID` | the sandbox ID |
+| `VMON_HOOK_TAP` | the TAP, e.g. `vmon3` |
+| `VMON_HOOK_HOST_IP` | the TAP's address, the guest's gateway |
+| `VMON_HOOK_GUEST_IP` | the guest's address |
+
+Its stdin is one JSON object, closed after it is written; stdout and stderr go to the node's own. It must exit 0 within 30 seconds, or it is killed and counts as failed.
+
+```json
+{"event":"attach","sandboxId":"i6sqy5gxbx3ghzbdn2wqp","teamId":"…","templateId":"base",
+ "metadata":{"owner":"ci"},"tap":"vmon3","mac":"02:76:6d:00:00:04",
+ "hostIp":"172.20.0.13","guestIp":"172.20.0.14","prefix":30}
+```
+
+`metadata` is the sandbox's E2B metadata as given at create; the node keeps it with the sandbox, so resumes, also on another node, get the same. A node process that restarts keeps running VMs without running `attach` again and runs `detach` when they stop.
+
+Hooks run concurrently for different sandboxes. For one TAP, `detach` finishes before the TAP is handed to another sandbox. A resumed sandbox gets a new TAP and its `attach` may run before the `detach` of its previous TAP finished, so keep per-attachment state keyed by the TAP, not the sandbox ID. `detach` also runs after a failed `attach`, so it must tolerate state that was never set up.
+
 ### Forwarded TCP
 
 `vmon serve --egress-tcp-proxy false` (`VMON_EGRESS_TCP_PROXY`, Linux, default `true`) starts no transparent proxy. Guest TCP then takes the same path as UDP and ICMP: the TAP gets no `REDIRECT` and no `ACCEPT` to a proxy port, and forwarded TCP passes the same per-sandbox chains (always-denied ranges, `allowOut` and `denyOut` CIDRs) before the TAP's NAT. Connections leave as the guest opened them, with its own TCP stack, and the host's routing, NAT, accounting and firewall rules apply to them as forwarded packets of the guest's address.
