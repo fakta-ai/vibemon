@@ -145,6 +145,7 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 		data_dir:       data.path().to_owned(),
 		internal_allow: Vec::new(),
 		proxy_port:     0,
+		tcp_proxy:      true,
 	})
 	.await
 	.unwrap();

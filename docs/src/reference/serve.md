@@ -108,6 +108,7 @@ These flags apply to the node role.
 | `--net-pool <NET_POOL>` | `VMON_NET_POOL` | `172.20.0.0/16` | Address pool for Linux TAP leases. Each sandbox gets a /30. |
 | `--vmm-user <VMM_USER>` | `VMON_VMM_USER` | none | `uid:gid` (numeric) that VMM processes drop to. Linux root only. See below. |
 | `--egress-internal-allow <EGRESS_INTERNAL_ALLOW>` | `VMON_EGRESS_INTERNAL_ALLOW` | none | CIDRs that sandboxes may reach despite the always-denied private ranges, comma separated. |
+| `--egress-tcp-proxy <BOOL>` | `VMON_EGRESS_TCP_PROXY` | `true` | Linux: send guest TCP through the node's transparent egress proxy. `false` starts no proxy: guest TCP is forwarded and NATed like UDP, under the same CIDR policy. The node then advertises neither `egress-domains` nor `egress-proxy`, so policies with domains, `rules` or `egressProxy` are placed on other nodes. See [Forwarded TCP](../operate/networking.md#forwarded-tcp). |
 
 **VMM privilege drop.** The node launches each VMM as `vmon vmm`:
 
