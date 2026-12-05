@@ -70,8 +70,9 @@ jobs:
       - name: lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # every crate but the guest agent, whose tests set file ownership and run as root below
       - name: test
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --exclude vmon-agent
 
       - name: package
         if: ${{ github.event_name != 'pull_request' }}
@@ -86,9 +87,11 @@ jobs:
             dist/vmon-${{ env.TARGET }}.tar.gz
             dist/vmon-${{ env.TARGET }}.tar.gz.sha256
 
-      # the node's network end-to-end tests against real TAP and veth interfaces and iptables, as root (the forwarded TCP and
-      # network hook changes live there); last, since it leaves root's files in target/
-      - name: network end to end
+      # as root, last, since it leaves root's files in target/: the node's network end-to-end tests against real TAP and
+      # veth interfaces and iptables (the forwarded TCP and network hook changes live there), and the guest agent's tests,
+      # which set file ownership
+      - name: root tests
         run: |
-          cargo test --locked -p vmon-node --lib --no-run
+          cargo test --locked -p vmon-node -p vmon-agent --lib --no-run
           sudo -E env "PATH=$PATH" VMON_EGRESS_NETNS_TEST=1 cargo test --locked -p vmon-node --lib -- egress net::hook
+          sudo -E env "PATH=$PATH" cargo test --locked -p vmon-agent

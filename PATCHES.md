@@ -19,7 +19,8 @@ once an upstream release contains one, it is dropped from the next branch.
 `.github/workflows/build.yml` runs on every tag `v*-p*` on a `patched/*` branch, on a dispatch naming one, and on every
 pull request into a `patched/*` branch. It uses upstream's own build files only: the toolchain `rust-toolchain.toml`
 pins (`rustup show`), upstream's formatter settings, `cargo clippy --workspace --all-targets -D warnings`, `cargo test
---workspace`, the node's network end-to-end tests as root (`VMON_EGRESS_NETNS_TEST=1`, `egress` and `net::hook`), and
+--workspace` (but the guest agent), and as root the guest agent's tests, which set file ownership, and the node's
+network end-to-end tests (`VMON_EGRESS_NETNS_TEST=1`, `egress` and `net::hook`), and
 for a tag upstream's release packaging for x86_64 Linux (`scripts/package-rust-release.sh`, smoke-run by
 `scripts/release-smoke.sh`), kept as the run's artifact. Nothing is published.
 
