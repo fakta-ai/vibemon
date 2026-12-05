@@ -955,6 +955,10 @@ under the 104-byte macOS `sun_path` limit.
   `shared_volumes`, `capacity: CapacityOverrides{cpus, memory_mb}`,
   `cluster_secret`, `vmm_user: Option<(uid, gid)>` (Linux root: VMMs drop to
   it; root without it runs VMMs with `--no-sandbox`), `egress_internal_allow`,
+  `egress_tcp_proxy: bool` (`--egress-tcp-proxy`/`VMON_EGRESS_TCP_PROXY`,
+  default `true`; `false` forwards guest TCP instead of proxying it),
+  `net_hook: Option<PathBuf>` (`--net-hook`/`VMON_NET_HOOK`: command run when a
+  sandbox's TAP attaches and detaches, `node::net::hook`),
   `registry_mirror: Option<String>` (`--registry-mirror`/`VMON_REGISTRY_MIRROR`:
   Docker Hub pull-through mirror tried first for anonymous `docker.io` base
   images, falling back to Docker Hub), `object_store:
@@ -1026,7 +1030,7 @@ libraries with `ldconfig` before envd serves.
 | macOS | user-mode NAT (`--net user`, libslirp in the VMM) | VMM user-net packet filter (`vmon vmm --user-net-policy <json>`, replaced live by control method `set_net_policy {policy}`): CIDR allow/deny + private ranges (incl. the slirp gateway, i.e. host loopback) on new TCP flows (SYN; established flows survive updates) and per UDP/ICMP packet. `allowOut` domains: the filter snoops answers of the slirp resolver (10.0.2.3) for allowed patterns and admits the answered IPs on TCP 80/443 only, TTL-bounded (60 s–1 h) in a capped table; addresses learned from other resolvers (DoH, 8.8.8.8, …) never unlock domains. `rules` and `egressProxy` need a node with feature `egress-proxy` (Linux); placement rejects otherwise with `sandbox_no_compatible_node`. |
 
 Node hooks (`node::egress`): `Egress::start(EgressConfig{data_dir,
-internal_allow, proxy_port})`, `features()`, `ca_bundle()` (→
+internal_allow, proxy_port, tcp_proxy})`, `features()`, `ca_bundle()` (→
 `GuestInit.ca_bundle`), `user_net_args(policy_path, &policy)` (every `--net
 user` launch incl. fork/resume; also needs `--net user`), `attach(id,
 EgressNet::{User{api_sock} | Tap{tap, host_ip, guest_ip}}, &policy)`,
@@ -1041,6 +1045,20 @@ only adds the policy rules (TAPs without this process's hooks, i.e. adopted
 during recovery, get the full install) and runs concurrently with the
 guest's GC4 `net_config`, `update` replaces the chains, and release resets
 them to closed. The CA lives in `<data_dir>/egress/`.
+With `tcp_proxy: false` (`--egress-tcp-proxy false`) no proxy runs: TAPs get
+neither the `REDIRECT` nor the `INPUT` accept, the per-TAP chains filter TCP
+like UDP/ICMP, `features()` is empty (no `egress-domains`/`egress-proxy`),
+and there is no CA.
+
+Network hook (`node::net::hook`, `--net-hook`): `SandboxManager::boot` runs
+`NetHook::attach` once the TAP lease is acquired and before `VmRuntime::launch`,
+with `Attachment{sandbox: HookSandbox{sandbox_id, team_id, template_id,
+metadata}, tap: TapLease}`; a failure runs `detach` and fails the boot. `Live`
+keeps the attachment, and `retire` runs `NetHook::detach` after the VMM is
+reaped and its egress released, before the TAP lease is released (also on a
+failed boot, and for adopted sandboxes from `SandboxMeta`). The command gets
+`VMON_HOOK_{EVENT,SANDBOX_ID,TAP,HOST_IP,GUEST_IP}` in an otherwise cleared
+environment (plus `PATH`), the attachment as JSON on stdin, and 30 s.
 
 Guest ports are never reached through the guest network: ingress uses GC4
 `tcp_connect` tunnels, so localhost-bound guest services work and no inbound
@@ -1106,7 +1124,8 @@ pub struct ResumeSandbox { pub end_at_ms: u64, pub init: GuestInit, pub network:
     pub remote: Option<paused_store::Remote>,   // published generation (object store)
     pub meta: Option<SandboxMeta>,              // authoritative metadata for adoption
     pub artifact_sources: Vec<NodeId>,          // template holders (cold boot, RAM base)
-    pub gpus: u32 }                             // as CreateSandbox::gpus
+    pub gpus: u32,                              // as CreateSandbox::gpus
+    pub metadata: BTreeMap<String,String> }     // E2B metadata; empty keeps the node's copy
 pub struct NetworkPolicy { pub allow_out: Vec<String>, pub deny_out: Vec<String>,
     pub egress_proxy: Option<EgressProxy>, pub rules: BTreeMap<String, Vec<NetworkRule>> }
 pub struct SandboxInfo { pub sandbox_id: String, pub state: String /* running|paused */,
@@ -1147,6 +1166,10 @@ to its gossip are skipped.
    install the profile's packages (systemd/OpenRC, sudo, chrony, ssh, curl,
    git, iptables, …), register the agent as the `envd` service, link
    `/usr/sbin/init` to the distro init. Unknown distros keep the agent as PID 1.
+   NixOS images with a system profile (`/nix/var/nix/profiles/system/init`)
+   are recorded as systemd and only get `/usr/sbin/init` linked to that
+   stage-2 init: their configuration declares the packages, users and the
+   `envd` unit, and `/etc` is generated read-only at boot.
    apt installs run `apt-get update` first; a failed install on sources using
    `deb.debian.org`/`security.debian.org` switches them to `archive.debian.org`
    (end-of-life releases) and retries once.

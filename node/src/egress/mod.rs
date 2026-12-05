@@ -4,7 +4,10 @@
 //! - Linux (TAP networking): a transparent proxy fed by iptables `REDIRECT`
 //!   implements the full E2B semantics (domains via Host/SNI, CIDR allow/deny,
 //!   private ranges, SOCKS5 `egressProxy`, HTTPS header `rules` via MITM) plus
-//!   a UDP/ICMP CIDR filter per TAP.
+//!   a UDP/ICMP CIDR filter per TAP. With `--egress-tcp-proxy false` there is
+//!   no proxy: TCP is forwarded through the TAP's NAT like UDP, under the same
+//!   CIDR filter, and policies that need the proxy (domains, `rules`,
+//!   `egressProxy`) are not placed on the node.
 //! - macOS (`--net user`): the policy is compiled into the VMM user-net filter
 //!   document ([`policy::VmmFilter`]), passed at launch with
 //!   `--user-net-policy` and replaced live through the VMM control method
@@ -52,6 +55,10 @@ pub struct EgressConfig {
 	pub internal_allow: Vec<String>,
 	/// Linux transparent proxy port (0 = ephemeral).
 	pub proxy_port:     u16,
+	/// Linux: send guest TCP through the transparent proxy. `false` forwards
+	/// it like UDP (connections leave with the guest's own TCP stack) and
+	/// drops the features that need the proxy.
+	pub tcp_proxy:      bool,
 }
 
 /// How a sandbox is connected, as provided by the node runtime.
@@ -73,7 +80,7 @@ struct Inner {
 	internal: Vec<policy::Cidr>,
 	attached: tokio::sync::Mutex<HashMap<String, EgressNet>>,
 	#[cfg(target_os = "linux")]
-	proxy:    Arc<linux::Proxy>,
+	proxy:    Option<Arc<linux::Proxy>>,
 	/// TAPs whose hooks target this process's proxy port (installed by
 	/// [`Egress::prepare_tap`] or a full [`Egress::attach`]) and the state of
 	/// their policy chains; attach and release only rewrite the chains.
@@ -113,10 +120,16 @@ impl Egress {
 		let internal = policy::parse_internal(&cfg.internal_allow).map_err(anyhow::Error::msg)?;
 		#[cfg(target_os = "linux")]
 		{
-			let ca = Arc::new(mitm::Ca::load_or_create(&cfg.data_dir.join("egress"))?);
-			let ca_pem = Some(ca.pem().to_string());
-			let proxy = linux::Proxy::start(cfg.proxy_port, proxy::Shared::new(Some(ca))?).await?;
-			tracing::info!(port = proxy.port(), "egress proxy listening");
+			let (proxy, ca_pem) = if cfg.tcp_proxy {
+				let ca = Arc::new(mitm::Ca::load_or_create(&cfg.data_dir.join("egress"))?);
+				let ca_pem = Some(ca.pem().to_string());
+				let proxy = linux::Proxy::start(cfg.proxy_port, proxy::Shared::new(Some(ca))?).await?;
+				tracing::info!(port = proxy.port(), "egress proxy listening");
+				(Some(proxy), ca_pem)
+			} else {
+				tracing::info!("egress TCP proxy off: guest TCP is forwarded");
+				(None, None)
+			};
 			Ok(Self {
 				inner: Arc::new(Inner {
 					internal,
@@ -129,7 +142,7 @@ impl Egress {
 		}
 		#[cfg(not(target_os = "linux"))]
 		{
-			let _ = (&cfg.data_dir, cfg.proxy_port);
+			let _ = (&cfg.data_dir, cfg.proxy_port, cfg.tcp_proxy);
 			Ok(Self {
 				inner: Arc::new(Inner {
 					internal,
@@ -142,11 +155,21 @@ impl Egress {
 
 	/// Node features contributed by egress (`MemberMeta.features`).
 	pub fn features(&self) -> Vec<String> {
-		if cfg!(target_os = "linux") {
+		#[cfg(target_os = "linux")]
+		let features = if self.inner.proxy.is_some() {
 			vec!["egress-domains".to_string(), "egress-proxy".to_string()]
 		} else {
-			vec!["egress-domains".to_string()]
-		}
+			Vec::new()
+		};
+		#[cfg(not(target_os = "linux"))]
+		let features = vec!["egress-domains".to_string()];
+		features
+	}
+
+	/// The transparent proxy's port, or `None` when guest TCP is forwarded.
+	#[cfg(target_os = "linux")]
+	fn proxy_port(&self) -> Option<u16> {
+		self.inner.proxy.as_ref().map(|proxy| proxy.port())
 	}
 
 	/// CA PEM the guest must trust for HTTPS `rules` (envd `/init` `caBundle`).
@@ -187,7 +210,7 @@ impl Egress {
 	pub async fn prepare_tap(&self, tap: &str) -> anyhow::Result<()> {
 		#[cfg(target_os = "linux")]
 		{
-			linux::install_hooks(tap, self.inner.proxy.port()).await?;
+			linux::install_hooks(tap, self.proxy_port()).await?;
 			self
 				.inner
 				.hooked
@@ -244,15 +267,20 @@ impl Egress {
 			},
 			#[cfg(target_os = "linux")]
 			EgressNet::Tap { tap, guest_ip, .. } => {
-				self.inner.proxy.set(*guest_ip, Arc::new(compiled.clone()));
+				if let Some(proxy) = &self.inner.proxy {
+					proxy.set(*guest_ip, Arc::new(compiled.clone()));
+				}
+				let port = self.proxy_port();
 				let chains = self.inner.hooked.lock().get(tap).copied();
 				let installed = match chains {
-					Some(Chains::Closed) => linux::open_filter(tap, &compiled).await,
-					Some(Chains::Open) => linux::apply_filter(tap, &compiled).await,
-					None => linux::install(tap, self.inner.proxy.port(), &compiled).await,
+					Some(Chains::Closed) => linux::open_filter(tap, &compiled, port.is_some()).await,
+					Some(Chains::Open) => linux::apply_filter(tap, &compiled, port.is_some()).await,
+					None => linux::install(tap, port, &compiled).await,
 				};
 				if let Err(e) = installed {
-					self.inner.proxy.remove(*guest_ip);
+					if let Some(proxy) = &self.inner.proxy {
+						proxy.remove(*guest_ip);
+					}
 					return Err(e.context(format!("installing egress rules for {sandbox_id}")));
 				}
 				self.inner.hooked.lock().insert(tap.clone(), Chains::Open);
@@ -287,8 +315,10 @@ impl Egress {
 			EgressNet::User { .. } => bail!("live user-net policy updates require a Unix control socket"),
 			#[cfg(target_os = "linux")]
 			EgressNet::Tap { tap, guest_ip, .. } => {
-				linux::apply_filter(tap, &compiled).await?;
-				self.inner.proxy.set(*guest_ip, Arc::new(compiled));
+				linux::apply_filter(tap, &compiled, self.inner.proxy.is_some()).await?;
+				if let Some(proxy) = &self.inner.proxy {
+					proxy.set(*guest_ip, Arc::new(compiled));
+				}
 				Ok(())
 			},
 			#[cfg(not(target_os = "linux"))]
@@ -328,7 +358,9 @@ impl Egress {
 			EgressNet::User { .. } => {},
 			#[cfg(target_os = "linux")]
 			EgressNet::Tap { tap, guest_ip, .. } => {
-				self.inner.proxy.remove(*guest_ip);
+				if let Some(proxy) = &self.inner.proxy {
+					proxy.remove(*guest_ip);
+				}
 				let hooked = self.inner.hooked.lock().contains_key(tap);
 				let closed = if hooked {
 					linux::close_filter(tap).await

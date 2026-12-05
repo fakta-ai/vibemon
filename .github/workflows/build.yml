@@ -1,0 +1,97 @@
+# Checks and builds a tag `v<upstream version>-p<N>` with upstream's own build files: its pinned toolchain
+# (rust-toolchain.toml), its formatter, lints and tests, and its release packaging (scripts/package-rust-release.sh,
+# smoke-run by scripts/release-smoke.sh), for x86_64 Linux. Runs for a pushed tag whose commit is on
+# `patched/v<upstream version>`, for a tag named in a dispatch, and for every pull request into a `patched/*` branch
+# (checks only, no packaging).
+#
+# Nothing is published: the packaged archive is kept as the run's artifact, as evidence that upstream's release build
+# still works with the changes in PATCHES.md. Read-only token, no stored secret, no cache.
+name: build
+on:
+  push:
+    tags: ["v*-p*"]
+  pull_request:
+    branches: ["patched/*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "An existing tag v<version>-p<N> to build"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+env:
+  TARGET: x86_64-unknown-linux-musl
+  # the linker upstream's CI uses for the static targets
+  ZIG_VERSION: "0.13.0"
+  CARGO_ZIGBUILD_VERSION: "0.24.1"
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          # every branch, to check which one holds the tag
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: check the tag
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-p[0-9]+$ ]] \
+            || { echo "::error::$TAG is not v<version>-p<N>"; exit 1; }
+          branch=patched/v${BASH_REMATCH[1]}
+          commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          [ "$(git rev-parse HEAD)" = "$commit" ] || { echo "::error::checked out $(git rev-parse HEAD), not $TAG"; exit 1; }
+          git merge-base --is-ancestor "$commit" "refs/remotes/origin/$branch" \
+            || { echo "::error::$TAG ($commit) is not on $branch"; exit 1; }
+          # change 1 of PATCHES.md: this workflow is the only one
+          extra=$(git ls-tree -r --name-only HEAD .github/workflows | grep -vx '.github/workflows/build.yml' || true)
+          [ -z "$extra" ] || { echo "::error::unexpected workflows: $extra"; exit 1; }
+
+      - name: toolchain
+        run: |
+          rustup show
+          rustup target add "$TARGET"
+          pip install --user "ziglang==$ZIG_VERSION" "cargo-zigbuild==$CARGO_ZIGBUILD_VERSION"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: format
+        run: cargo fmt --all -- --check
+
+      - name: lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # every crate but the guest agent, whose tests set file ownership and run as root below
+      - name: test
+        run: cargo test --locked --workspace --exclude vmon-agent
+
+      - name: package
+        if: ${{ github.event_name != 'pull_request' }}
+        run: ./scripts/package-rust-release.sh --target "$TARGET"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.event_name != 'pull_request' }}
+        with:
+          name: vmon-${{ env.TARGET }}
+          if-no-files-found: error
+          path: |
+            dist/vmon-${{ env.TARGET }}.tar.gz
+            dist/vmon-${{ env.TARGET }}.tar.gz.sha256
+
+      # as root, last, since it leaves root's files in target/: the node's network end-to-end tests against real TAP and
+      # veth interfaces and iptables (the forwarded TCP and network hook changes live there), and the guest agent's tests,
+      # which set file ownership
+      - name: root tests
+        run: |
+          cargo test --locked -p vmon-node -p vmon-agent --lib --no-run
+          sudo -E env "PATH=$PATH" VMON_EGRESS_NETNS_TEST=1 cargo test --locked -p vmon-node --lib -- egress net::hook
+          sudo -E env "PATH=$PATH" cargo test --locked -p vmon-agent

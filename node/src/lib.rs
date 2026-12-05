@@ -91,6 +91,12 @@ impl Node {
 
 		let net =
 			NetManager::new(config.net_mode, &config.net_pool, config.vmm_user.map(|(uid, _)| uid))?;
+		if let Some(hook) = &config.net_hook {
+			anyhow::ensure!(hook.is_file(), "--net-hook {} is not a file", hook.display());
+			if !net.features().iter().any(|feature| feature == "net-tap") {
+				tracing::warn!("--net-hook runs only for TAP networking on Linux; it is ignored here");
+			}
+		}
 		// SAFETY: geteuid has no preconditions.
 		let root = unsafe { libc::geteuid() } == 0;
 		let isolation = match (cfg!(target_os = "linux") && root, config.vmm_user) {
@@ -114,6 +120,7 @@ impl Node {
 			data_dir:       config.data_dir.clone(),
 			internal_allow: config.egress_internal_allow.clone(),
 			proxy_port:     0,
+			tcp_proxy:      config.egress_tcp_proxy,
 		})
 		.await
 		.context("starting egress enforcement")?;
@@ -158,6 +165,7 @@ impl Node {
 				lazy_resume: config.lazy_resume,
 				s3_mounts_allow_private: config.s3_mounts_allow_private,
 				gpus,
+				net_hook: config.net_hook.clone().map(net::hook::NetHook::new),
 			},
 			vms,
 			builder.clone(),

@@ -56,6 +56,12 @@ pub struct NodeConfig {
 	pub vmm_user:                Option<(u32, u32)>,
 	/// CIDRs exempt from the always-denied private ranges in egress policy.
 	pub egress_internal_allow:   Vec<String>,
+	/// Linux: guest TCP goes through the transparent egress proxy
+	/// (`--egress-tcp-proxy`); `false` forwards it like UDP.
+	pub egress_tcp_proxy:        bool,
+	/// Command run when a sandbox's TAP attaches and detaches
+	/// (`--net-hook`, [`crate::net::hook`]); `None` runs nothing.
+	pub net_hook:                Option<PathBuf>,
 	/// Docker Hub pull-through mirror (`--registry-mirror`), tried first for
 	/// anonymous `docker.io` base images.
 	pub registry_mirror:         Option<String>,

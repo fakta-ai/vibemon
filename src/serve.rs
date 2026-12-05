@@ -157,6 +157,17 @@ pub struct ServeArgs {
 	/// separated).
 	#[arg(long, env = "VMON_EGRESS_INTERNAL_ALLOW", value_delimiter = ',')]
 	egress_internal_allow:   Vec<String>,
+	/// Linux: send guest TCP through the transparent egress proxy. `false`
+	/// forwards it through the TAP's NAT like UDP, under the same CIDR policy;
+	/// the node then takes no policy with domains, `rules` or `egressProxy`.
+	#[arg(long, env = "VMON_EGRESS_TCP_PROXY", default_value_t = true, action = clap::ArgAction::Set)]
+	egress_tcp_proxy:        bool,
+	/// Node role, Linux TAP networking: a command run when a sandbox's TAP
+	/// attaches (before its VM starts; a failure fails the start) and
+	/// detaches (after the VM stopped), with the event as JSON on stdin and
+	/// `VMON_HOOK_*` variables. Unset runs nothing.
+	#[arg(long, env = "VMON_NET_HOOK")]
+	net_hook:                Option<PathBuf>,
 	/// Docker Hub pull-through mirror tried first for anonymous `docker.io`
 	/// template base images, e.g. `https://mirror.gcr.io` (falls back to
 	/// Docker Hub).
@@ -309,6 +320,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 			cluster_secret:          secret.clone(),
 			vmm_user:                args.vmm_user,
 			egress_internal_allow:   args.egress_internal_allow.clone(),
+			egress_tcp_proxy:        args.egress_tcp_proxy,
+			net_hook:                args.net_hook.clone(),
 			registry_mirror:         args.registry_mirror.clone(),
 			object_store:            object_store.clone(),
 			lazy_resume:             args.lazy_resume,
